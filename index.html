@@ -1,0 +1,1750 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>3D Christmas Snow Globe</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            width: 100vw;
+            height: 100vh;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #132245;
+            touch-action: none;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            touch-action: none;
+            outline: none;
+        }
+    </style>
+</head>
+<body>
+    <!-- Classic Three.js r128 only (zero ES modules, zero external OrbitControls, zero post-processing) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        (function () {
+            'use strict';
+
+            if (typeof THREE === 'undefined') return;
+
+            /* =================================================================
+               1. SCENE, MOODS, CAMERA & SAFE WEBGL RENDERER
+               ================================================================= */
+            var MOODS = {
+                twilight: {
+                    bg: new THREE.Color(0x132245),
+                    fog: new THREE.Color(0x132245),
+                    ambientColor: new THREE.Color(0x6e92c8),
+                    ambientIntensity: 0.92,
+                    keyColor: new THREE.Color(0xffe8c2),
+                    keyIntensity: 1.15,
+                    rimColor: new THREE.Color(0x7cc4ff),
+                    rimIntensity: 0.85,
+                    uplightIntensity: 1.65,
+                    cabinGlow: 1.25
+                },
+                golden: {
+                    bg: new THREE.Color(0x361d3e),
+                    fog: new THREE.Color(0x361d3e),
+                    ambientColor: new THREE.Color(0xd99662),
+                    ambientIntensity: 0.96,
+                    keyColor: new THREE.Color(0xffdcb0),
+                    keyIntensity: 1.22,
+                    rimColor: new THREE.Color(0xf5b762),
+                    rimIntensity: 0.92,
+                    uplightIntensity: 1.95,
+                    cabinGlow: 1.15
+                }
+            };
+
+            var isGoldenMood = false;
+            var moodLerp = 0;
+
+            var scene = new THREE.Scene();
+            scene.background = MOODS.twilight.bg.clone();
+            scene.fog = new THREE.FogExp2(0x132245, 0.02);
+
+            var width = window.innerWidth || document.documentElement.clientWidth || 360;
+            var height = window.innerHeight || document.documentElement.clientHeight || 640;
+
+            var camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 120);
+
+            var renderer;
+            try {
+                renderer = new THREE.WebGLRenderer({
+                    antialias: true,
+                    alpha: false,
+                    powerPreference: 'default'
+                });
+            } catch (err) {
+                try {
+                    renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
+                } catch (err2) {
+                    return;
+                }
+            }
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            renderer.setSize(width, height);
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.04;
+            document.body.appendChild(renderer.domElement);
+
+            /* =================================================================
+               2. BUILT-IN SMOOTH ORBIT / TOUCH / PINCH-TO-ZOOM CONTROLLER
+               ================================================================= */
+            var isPortrait = width < height;
+            var orbitTarget = new THREE.Vector3(0, 0.25, 0);
+            var orbitTheta = 0.28;
+            var orbitPhi = 1.28;
+            var orbitRadius = isPortrait ? 17.5 : 13.8;
+
+            var targetTheta = orbitTheta;
+            var targetPhi = orbitPhi;
+            var targetRadius = orbitRadius;
+            var MIN_RADIUS = 7.8;
+            var MAX_RADIUS = 24.0;
+            var MIN_PHI = 0.42;
+            var MAX_PHI = 1.72;
+
+            var autoRotate = true;
+            var resumeRotateTimer = null;
+
+            function pauseAutoRotate() {
+                autoRotate = false;
+                if (resumeRotateTimer) clearTimeout(resumeRotateTimer);
+                resumeRotateTimer = setTimeout(function () {
+                    autoRotate = true;
+                }, 4000);
+            }
+
+            function updateCameraFromOrbit(dt) {
+                if (autoRotate) {
+                    targetTheta += dt * 0.16;
+                }
+                orbitTheta += (targetTheta - orbitTheta) * Math.min(1, dt * 8.5);
+                orbitPhi += (targetPhi - orbitPhi) * Math.min(1, dt * 8.5);
+                orbitRadius += (targetRadius - orbitRadius) * Math.min(1, dt * 8.5);
+
+                var sinPhi = Math.sin(orbitPhi);
+                camera.position.set(
+                    orbitTarget.x + orbitRadius * sinPhi * Math.sin(orbitTheta),
+                    orbitTarget.y + orbitRadius * Math.cos(orbitPhi),
+                    orbitTarget.z + orbitRadius * sinPhi * Math.cos(orbitTheta)
+                );
+                camera.lookAt(orbitTarget);
+            }
+
+            /* =================================================================
+               3. PROCEDURAL CANVAS TEXTURES (ZERO EXTERNAL ASSETS)
+               ================================================================= */
+            function createRadialTexture(stops) {
+                var size = 128;
+                var canvas = document.createElement('canvas');
+                canvas.width = size;
+                canvas.height = size;
+                var ctx = canvas.getContext('2d');
+                var grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+                for (var i = 0; i < stops.length; i++) {
+                    grad.addColorStop(stops[i][0], stops[i][1]);
+                }
+                ctx.fillStyle = grad;
+                ctx.fillRect(0, 0, size, size);
+                var tex = new THREE.CanvasTexture(canvas);
+                tex.needsUpdate = true;
+                return tex;
+            }
+
+            function createWalnutTexture() {
+                var canvas = document.createElement('canvas');
+                canvas.width = 512;
+                canvas.height = 256;
+                var ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#381e11';
+                ctx.fillRect(0, 0, 512, 256);
+                for (var y = 0; y < 256; y++) {
+                    var wave = Math.sin(y * 0.09) * 14 + Math.sin(y * 0.25) * 5;
+                    var shade = 34 + Math.sin((y + wave) * 0.22) * 14 + (Math.random() - 0.5) * 6;
+                    ctx.fillStyle = 'rgb(' + Math.floor(shade * 1.65) + ',' + Math.floor(shade * 0.86) + ',' + Math.floor(shade * 0.48) + ')';
+                    ctx.fillRect(0, y, 512, 1);
+                }
+                var tex = new THREE.CanvasTexture(canvas);
+                tex.wrapS = THREE.RepeatWrapping;
+                tex.wrapT = THREE.RepeatWrapping;
+                tex.repeat.set(2, 1);
+                return tex;
+            }
+
+            function createBarkTexture() {
+                var canvas = document.createElement('canvas');
+                canvas.width = 128;
+                canvas.height = 256;
+                var ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#2d1c12';
+                ctx.fillRect(0, 0, 128, 256);
+                for (var x = 0; x < 128; x += 2) {
+                    var shade = 28 + Math.random() * 20;
+                    ctx.fillStyle = 'rgb(' + Math.floor(shade * 1.35) + ',' + Math.floor(shade * 0.85) + ',' + Math.floor(shade * 0.55) + ')';
+                    ctx.fillRect(x, 0, 2, 256);
+                }
+                for (var i = 0; i < 180; i++) {
+                    ctx.fillStyle = Math.random() > 0.5 ? 'rgba(15,8,4,0.42)' : 'rgba(92,62,38,0.2)';
+                    ctx.fillRect(Math.random() * 128, Math.random() * 256, 2 + Math.random() * 4, 8 + Math.random() * 20);
+                }
+                var tex = new THREE.CanvasTexture(canvas);
+                tex.wrapS = THREE.RepeatWrapping;
+                tex.wrapT = THREE.RepeatWrapping;
+                return tex;
+            }
+
+            var glowTex = createRadialTexture([
+                [0.0, 'rgba(255,248,220,1.0)'],
+                [0.25, 'rgba(255,215,120,0.58)'],
+                [0.6, 'rgba(255,180,80,0.14)'],
+                [1.0, 'rgba(0,0,0,0.0)']
+            ]);
+            var snowTex = createRadialTexture([
+                [0.0, 'rgba(255,255,255,1.0)'],
+                [0.35, 'rgba(225,238,255,0.75)'],
+                [0.75, 'rgba(190,215,245,0.16)'],
+                [1.0, 'rgba(0,0,0,0.0)']
+            ]);
+            var smokeTex = createRadialTexture([
+                [0.0, 'rgba(225,230,240,0.48)'],
+                [0.5, 'rgba(195,205,220,0.18)'],
+                [1.0, 'rgba(0,0,0,0.0)']
+            ]);
+            var walnutTex = createWalnutTexture();
+            var barkTex = createBarkTexture();
+
+            /* =================================================================
+               4. BRIGHT FESTIVE LIGHTING, STARS & AURORA RIBBONS
+               ================================================================= */
+            var ambientLight = new THREE.AmbientLight(MOODS.twilight.ambientColor.clone(), MOODS.twilight.ambientIntensity);
+            scene.add(ambientLight);
+
+            var hemiLight = new THREE.HemisphereLight(0x9ec5ff, 0x8a5a36, 0.52);
+            scene.add(hemiLight);
+
+            var keyLight = new THREE.DirectionalLight(MOODS.twilight.keyColor.clone(), MOODS.twilight.keyIntensity);
+            keyLight.position.set(6, 10, 8);
+            scene.add(keyLight);
+
+            var rimLight = new THREE.DirectionalLight(MOODS.twilight.rimColor.clone(), MOODS.twilight.rimIntensity);
+            rimLight.position.set(-8, 6, -8);
+            scene.add(rimLight);
+
+            var uplight = new THREE.PointLight(0xffbe63, MOODS.twilight.uplightIntensity, 14, 1.5);
+            uplight.position.set(0, -1.4, 0);
+            scene.add(uplight);
+
+            var starLight = new THREE.PointLight(0xffe082, 1.35, 11, 1.6);
+            starLight.position.set(0.18, 2.85, 0.08);
+            scene.add(starLight);
+
+            // Distant background stars
+            var skyStarCount = 320;
+            var skyStarPos = new Float32Array(skyStarCount * 3);
+            for (var sIdx = 0; sIdx < skyStarCount; sIdx++) {
+                var i3 = sIdx * 3;
+                var sr = 26 + Math.random() * 24;
+                var stheta = Math.random() * Math.PI * 2;
+                var sphi = Math.random() * Math.PI * 0.65;
+                skyStarPos[i3] = sr * Math.sin(sphi) * Math.cos(stheta);
+                skyStarPos[i3 + 1] = sr * Math.cos(sphi) - 3;
+                skyStarPos[i3 + 2] = sr * Math.sin(sphi) * Math.sin(stheta);
+            }
+            var skyStarGeo = new THREE.BufferGeometry();
+            skyStarGeo.setAttribute('position', new THREE.BufferAttribute(skyStarPos, 3));
+            scene.add(new THREE.Points(skyStarGeo, new THREE.PointsMaterial({
+                size: 0.32,
+                map: snowTex,
+                color: 0xdce7ff,
+                transparent: true,
+                opacity: 0.65,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            })));
+
+            // Waving golden & cyan aurora ribbons behind the globe
+            var auroraGroup = new THREE.Group();
+            auroraGroup.position.set(0, 6.5, -19);
+            scene.add(auroraGroup);
+
+            var auroraColors = [0x38bdf8, 0x34d399, 0xfbbf24];
+            var auroraRibbons = [];
+            auroraColors.forEach(function (colHex, idx) {
+                var aGeo = new THREE.PlaneGeometry(34, 4.2, 32, 1);
+                var aMat = new THREE.MeshBasicMaterial({
+                    color: colHex,
+                    transparent: true,
+                    opacity: 0.14 - idx * 0.025,
+                    side: THREE.DoubleSide,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                });
+                var mesh = new THREE.Mesh(aGeo, aMat);
+                mesh.position.set((idx - 1) * 3.5, idx * 1.4, -idx * 2.2);
+                mesh.rotation.x = 0.25;
+                auroraGroup.add(mesh);
+                auroraRibbons.push({ mesh: mesh, geo: aGeo, baseY: mesh.position.y, phase: idx * 1.8 });
+            });
+
+            /* =================================================================
+               5. SNOW GLOBE, WALNUT & BRASS PEDESTAL & SNOWY FLOOR
+               ================================================================= */
+            var GLOBE_RADIUS = 4.65;
+            var FLOOR_Y = -2.15;
+
+            var globeGroup = new THREE.Group();
+            scene.add(globeGroup);
+
+            var interiorGroup = new THREE.Group();
+            globeGroup.add(interiorGroup);
+
+            var walnutMat = new THREE.MeshStandardMaterial({
+                map: walnutTex,
+                color: 0x6e3f23,
+                roughness: 0.55,
+                metalness: 0.08
+            });
+            var brassMat = new THREE.MeshStandardMaterial({
+                color: 0xc5a258,
+                roughness: 0.32,
+                metalness: 0.82
+            });
+
+            var basePoints = [
+                new THREE.Vector2(0.01, -4.25),
+                new THREE.Vector2(4.25, -4.25),
+                new THREE.Vector2(4.32, -4.05),
+                new THREE.Vector2(4.02, -3.72),
+                new THREE.Vector2(3.65, -3.28),
+                new THREE.Vector2(3.72, -2.92),
+                new THREE.Vector2(3.98, -2.42),
+                new THREE.Vector2(4.12, -2.15),
+                new THREE.Vector2(3.85, -2.12),
+                new THREE.Vector2(0.01, -2.12)
+            ];
+            var pedestalMesh = new THREE.Mesh(new THREE.LatheGeometry(basePoints, 48), walnutMat);
+            globeGroup.add(pedestalMesh);
+
+            var ringTop = new THREE.Mesh(new THREE.TorusGeometry(4.04, 0.09, 12, 64), brassMat);
+            ringTop.rotation.x = Math.PI / 2;
+            ringTop.position.y = -2.22;
+            var ringBot = new THREE.Mesh(new THREE.TorusGeometry(4.22, 0.075, 12, 64), brassMat);
+            ringBot.rotation.x = Math.PI / 2;
+            ringBot.position.y = -3.96;
+            globeGroup.add(ringTop, ringBot);
+
+            var snowFloorMat = new THREE.MeshStandardMaterial({
+                color: 0xe6edf6,
+                roughness: 0.82,
+                metalness: 0.02
+            });
+            var terrainMesh = new THREE.Mesh(new THREE.CylinderGeometry(3.88, 3.88, 0.36, 48), snowFloorMat);
+            terrainMesh.position.y = FLOOR_Y + 0.02;
+            interiorGroup.add(terrainMesh);
+
+            var moundMesh = new THREE.Mesh(
+                new THREE.SphereGeometry(3.86, 40, 20, 0, Math.PI * 2, 0, Math.PI * 0.28),
+                snowFloorMat
+            );
+            moundMesh.scale.set(1, 0.22, 1);
+            moundMesh.position.y = FLOOR_Y - 0.35;
+            interiorGroup.add(moundMesh);
+
+            // Clear glass globe + soft Fresnel rim shader (no glare)
+            var glassOuter = new THREE.Mesh(
+                new THREE.SphereGeometry(GLOBE_RADIUS, 48, 40),
+                new THREE.MeshPhongMaterial({
+                    color: 0xbfd8f5,
+                    specular: 0xffffff,
+                    shininess: 85,
+                    transparent: true,
+                    opacity: 0.09,
+                    depthWrite: false
+                })
+            );
+            globeGroup.add(glassOuter);
+
+            var fresnelMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    rimColor: { value: new THREE.Color(0x9bc4f0) }
+                },
+                vertexShader: [
+                    'varying vec3 vNormal;',
+                    'varying vec3 vViewPosition;',
+                    'void main() {',
+                    '  vNormal = normalize(normalMatrix * normal);',
+                    '  vec4 mvPos = modelViewMatrix * vec4(position, 1.0);',
+                    '  vViewPosition = -mvPos.xyz;',
+                    '  gl_Position = projectionMatrix * mvPos;',
+                    '}'
+                ].join('\n'),
+                fragmentShader: [
+                    'uniform vec3 rimColor;',
+                    'varying vec3 vNormal;',
+                    'varying vec3 vViewPosition;',
+                    'void main() {',
+                    '  vec3 viewDir = normalize(vViewPosition);',
+                    '  float fresnel = pow(1.0 - max(0.0, dot(viewDir, vNormal)), 3.2);',
+                    '  gl_FragColor = vec4(rimColor, fresnel * 0.34);',
+                    '}'
+                ].join('\n'),
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            });
+            globeGroup.add(new THREE.Mesh(new THREE.SphereGeometry(GLOBE_RADIUS + 0.02, 48, 40), fresnelMat));
+
+            /* =================================================================
+               6. LUSH CHRISTMAS TREE (9 TIERS, BARK TRUNK, GARLANDS, BAUBLES)
+               ================================================================= */
+            var treeGroup = new THREE.Group();
+            treeGroup.position.set(0.18, FLOOR_Y + 0.16, 0.08);
+            interiorGroup.add(treeGroup);
+
+            var TREE_H = 4.45;
+            var TREE_R = 1.66;
+
+            var trunkMat = new THREE.MeshStandardMaterial({
+                map: barkTex,
+                color: 0x734b30,
+                roughness: 0.9,
+                metalness: 0.03
+            });
+            var trunkMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.25, 1.22, 16), trunkMat);
+            trunkMesh.position.y = 0.58;
+            treeGroup.add(trunkMesh);
+
+            var rootBase = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.36, 0.18, 12), trunkMat);
+            rootBase.position.y = 0.09;
+            treeGroup.add(rootBase);
+
+            var pineMats = [
+                new THREE.MeshStandardMaterial({ color: 0x135935, roughness: 0.82, metalness: 0.04 }),
+                new THREE.MeshStandardMaterial({ color: 0x186b40, roughness: 0.8, metalness: 0.04 }),
+                new THREE.MeshStandardMaterial({ color: 0x1d7a4a, roughness: 0.78, metalness: 0.05 })
+            ];
+            var tipSnowMat = new THREE.MeshStandardMaterial({ color: 0xf4f8fc, roughness: 0.65, metalness: 0.02 });
+
+            var tierConfigs = [
+                { y: 0.98, r: 1.66, h: 1.18, lobes: 12 },
+                { y: 1.48, r: 1.48, h: 1.12, lobes: 11 },
+                { y: 1.96, r: 1.30, h: 1.04, lobes: 10 },
+                { y: 2.42, r: 1.12, h: 0.96, lobes: 9 },
+                { y: 2.86, r: 0.94, h: 0.88, lobes: 8 },
+                { y: 3.26, r: 0.75, h: 0.78, lobes: 7 },
+                { y: 3.62, r: 0.56, h: 0.68, lobes: 6 },
+                { y: 3.94, r: 0.38, h: 0.58, lobes: 6 },
+                { y: 4.22, r: 0.22, h: 0.48, lobes: 5 }
+            ];
+
+            tierConfigs.forEach(function (cfg, idx) {
+                var segs = cfg.lobes * 4;
+                var boughGeo = new THREE.ConeGeometry(cfg.r, cfg.h, segs, 3);
+                var pos = boughGeo.attributes.position;
+                for (var i = 0; i < pos.count; i++) {
+                    var vx = pos.getX(i);
+                    var vy = pos.getY(i);
+                    var vz = pos.getZ(i);
+                    var radial = Math.hypot(vx, vz);
+                    if (radial > 0.08 && vy < cfg.h * 0.28) {
+                        var ang = Math.atan2(vz, vx);
+                        var scallop = 0.85 + Math.sin(ang * cfg.lobes + idx * 0.7) * 0.17;
+                        var droop = Math.sin(ang * cfg.lobes + idx * 0.7) * 0.06;
+                        pos.setX(i, vx * scallop);
+                        pos.setZ(i, vz * scallop);
+                        pos.setY(i, vy - droop);
+                    }
+                }
+                boughGeo.computeVertexNormals();
+                var boughMesh = new THREE.Mesh(boughGeo, pineMats[idx % pineMats.length]);
+                boughMesh.position.y = cfg.y;
+                boughMesh.rotation.y = idx * 0.52;
+                treeGroup.add(boughMesh);
+
+                for (var l = 0; l < cfg.lobes; l++) {
+                    var lang = (l / cfg.lobes) * Math.PI * 2 + idx * 0.52 + Math.PI / (cfg.lobes * 2);
+                    var sr = cfg.r * 0.88;
+                    var clump = new THREE.Mesh(new THREE.SphereGeometry(0.084 - idx * 0.006, 8, 6), tipSnowMat);
+                    clump.scale.set(1.42, 0.36, 1.0);
+                    clump.position.set(Math.cos(lang) * sr, cfg.y - cfg.h * 0.43, Math.sin(lang) * sr);
+                    clump.rotation.y = -lang;
+                    treeGroup.add(clump);
+                }
+            });
+
+            // Spiraling golden beaded tinsel garland
+            var beadMat = new THREE.MeshStandardMaterial({
+                color: 0xfde68a,
+                emissive: 0xd9a036,
+                emissiveIntensity: 0.42,
+                roughness: 0.22,
+                metalness: 0.88
+            });
+            var beadGeo = new THREE.SphereGeometry(0.038, 8, 8);
+            var garlandBeads = 128;
+            for (var g = 0; g < garlandBeads; g++) {
+                var gt = g / (garlandBeads - 1);
+                var gy = 0.62 + gt * (TREE_H - 0.56);
+                var gr = (1 - gt) * (TREE_R * 0.96) + 0.06;
+                var ga = gt * Math.PI * 2 * 5.2;
+                var sag = Math.sin(gt * Math.PI * 26) * 0.035;
+                var bead = new THREE.Mesh(beadGeo, beadMat);
+                bead.position.set(Math.cos(ga) * gr, gy + sag, Math.sin(ga) * gr);
+                bead.scale.setScalar(g % 4 === 0 ? 1.28 : 0.88);
+                treeGroup.add(bead);
+            }
+
+            // Colorful glossy glass baubles
+            var baubleColors = [0xdc2626, 0xf59e0b, 0x2563eb, 0x10b981, 0xf8fafc];
+            var baubleGeo = new THREE.SphereGeometry(0.084, 14, 14);
+            tierConfigs.slice(0, 7).forEach(function (cfg, idx) {
+                var count = Math.max(4, 10 - idx);
+                for (var b = 0; b < count; b++) {
+                    var bang = (b / count) * Math.PI * 2 + idx * 1.15;
+                    var br = cfg.r * 0.86;
+                    var bMat = new THREE.MeshStandardMaterial({
+                        color: baubleColors[(idx + b) % baubleColors.length],
+                        roughness: 0.18,
+                        metalness: 0.72
+                    });
+                    var bauble = new THREE.Mesh(baubleGeo, bMat);
+                    bauble.position.set(Math.cos(bang) * br, cfg.y - cfg.h * 0.34 + (b % 2) * 0.07, Math.sin(bang) * br);
+                    bauble.scale.setScalar(0.86 + ((b * 37) % 10) * 0.032);
+                    treeGroup.add(bauble);
+                }
+            });
+
+            // 56 warm twinkling fairy lights
+            var orbColors = [0xffe066, 0xff6b81, 0xfff8dc, 0x74d4ff];
+            var orbGeo = new THREE.SphereGeometry(0.04, 8, 8);
+            var fairyOrbs = [];
+            for (var fi = 0; fi < 56; fi++) {
+                var ft = 0.06 + Math.random() * 0.86;
+                var fy = 0.66 + ft * (TREE_H - 0.52);
+                var fr = (1 - ft) * (TREE_R * 0.94) + 0.08;
+                var fa = Math.random() * Math.PI * 2;
+                var col = orbColors[fi % orbColors.length];
+                var oMat = new THREE.MeshStandardMaterial({
+                    color: col,
+                    emissive: col,
+                    emissiveIntensity: 0.82,
+                    roughness: 0.2,
+                    metalness: 0.45
+                });
+                var orb = new THREE.Mesh(orbGeo, oMat);
+                orb.position.set(Math.cos(fa) * fr, fy, Math.sin(fa) * fr);
+                treeGroup.add(orb);
+                fairyOrbs.push({ mat: oMat, speed: 1.8 + Math.random() * 2.2, phase: Math.random() * Math.PI * 2, t: ft });
+            }
+
+            // Multi-pointed faceted golden star topper
+            var starGroup = new THREE.Group();
+            starGroup.position.y = TREE_H + 0.24;
+            treeGroup.add(starGroup);
+
+            var starMat = new THREE.MeshStandardMaterial({
+                color: 0xfff3b0,
+                emissive: 0xf5b731,
+                emissiveIntensity: 1.15,
+                roughness: 0.16,
+                metalness: 0.9
+            });
+            var sMain = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), starMat);
+            sMain.scale.set(0.7, 1.5, 0.7);
+            var sCross = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), starMat);
+            sCross.scale.set(1.5, 0.66, 0.66);
+            var sDiag1 = new THREE.Mesh(new THREE.OctahedronGeometry(0.2, 0), starMat);
+            sDiag1.rotation.z = Math.PI / 4;
+            sDiag1.scale.set(1.25, 0.6, 0.6);
+            var sDiag2 = new THREE.Mesh(new THREE.OctahedronGeometry(0.2, 0), starMat);
+            sDiag2.rotation.z = -Math.PI / 4;
+            sDiag2.scale.set(1.25, 0.6, 0.6);
+            starGroup.add(sMain, sCross, sDiag1, sDiag2);
+
+            var starHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+                map: glowTex,
+                transparent: true,
+                opacity: 0.52,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            }));
+            starHalo.scale.set(1.9, 1.9, 1);
+            starGroup.add(starHalo);
+
+            var starHitBox = new THREE.Mesh(
+                new THREE.SphereGeometry(0.55, 10, 10),
+                new THREE.MeshBasicMaterial({ visible: false })
+            );
+            starGroup.add(starHitBox);
+
+            /* =================================================================
+               7. INTERACTIVE 3D SNOWMAN
+               ================================================================= */
+            var snowmanGroup = new THREE.Group();
+            snowmanGroup.position.set(1.05, FLOOR_Y + 0.16, 1.38);
+            snowmanGroup.rotation.y = -0.35;
+            interiorGroup.add(snowmanGroup);
+
+            var smSnowMat = new THREE.MeshStandardMaterial({ color: 0xe8eff7, roughness: 0.75 });
+            var coalMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.5 });
+            var carrotMat = new THREE.MeshStandardMaterial({ color: 0xd96b1c, roughness: 0.55 });
+            var scarfMat = new THREE.MeshStandardMaterial({ color: 0x99202a, roughness: 0.86 });
+            var hatMat = new THREE.MeshStandardMaterial({ color: 0x1e1e24, roughness: 0.82 });
+            var hatRibbonMat = new THREE.MeshStandardMaterial({ color: 0x8c1d28, roughness: 0.62 });
+            var twigMat = new THREE.MeshStandardMaterial({ color: 0x3b2416, roughness: 0.9 });
+
+            var smBot = new THREE.Mesh(new THREE.SphereGeometry(0.32, 18, 14), smSnowMat);
+            smBot.scale.set(1.06, 0.9, 1.06);
+            smBot.position.y = 0.25;
+            var smMid = new THREE.Mesh(new THREE.SphereGeometry(0.24, 18, 14), smSnowMat);
+            smMid.scale.set(1.04, 0.92, 1.04);
+            smMid.position.y = 0.66;
+            var smHead = new THREE.Mesh(new THREE.SphereGeometry(0.17, 18, 14), smSnowMat);
+            smHead.position.y = 0.99;
+            snowmanGroup.add(smBot, smMid, smHead);
+
+            [0.57, 0.68, 0.79].forEach(function (by) {
+                var btn = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 8), coalMat);
+                btn.position.set(0, by, 0.22);
+                snowmanGroup.add(btn);
+            });
+
+            [-0.058, 0.058].forEach(function (ex) {
+                var eye = new THREE.Mesh(new THREE.SphereGeometry(0.02, 8, 8), coalMat);
+                eye.position.set(ex, 1.03, 0.148);
+                snowmanGroup.add(eye);
+            });
+            for (var sd = -2; sd <= 2; sd++) {
+                var dot = new THREE.Mesh(new THREE.SphereGeometry(0.012, 6, 6), coalMat);
+                dot.position.set(sd * 0.032, 0.94 + Math.abs(sd) * 0.008, 0.155 - Math.abs(sd) * 0.01);
+                snowmanGroup.add(dot);
+            }
+            var nose = new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.16, 10), carrotMat);
+            nose.rotation.x = Math.PI / 2;
+            nose.position.set(0, 0.99, 0.22);
+            snowmanGroup.add(nose);
+
+            var scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.165, 0.038, 10, 22), scarfMat);
+            scarfRing.rotation.x = Math.PI / 2;
+            scarfRing.position.y = 0.84;
+            var scarfTail1 = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.22, 0.032), scarfMat);
+            scarfTail1.position.set(0.11, 0.72, 0.13);
+            scarfTail1.rotation.z = -0.18;
+            var scarfTail2 = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.16, 0.028), scarfMat);
+            scarfTail2.position.set(0.06, 0.74, 0.15);
+            scarfTail2.rotation.z = 0.1;
+            snowmanGroup.add(scarfRing, scarfTail1, scarfTail2);
+
+            var hatBrim = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.028, 18), hatMat);
+            hatBrim.position.y = 1.13;
+            var hatCrown = new THREE.Mesh(new THREE.CylinderGeometry(0.135, 0.125, 0.22, 18), hatMat);
+            hatCrown.position.y = 1.25;
+            var hatBand = new THREE.Mesh(new THREE.CylinderGeometry(0.131, 0.129, 0.048, 18), hatRibbonMat);
+            hatBand.position.y = 1.17;
+            snowmanGroup.add(hatBrim, hatCrown, hatBand);
+
+            var armL = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.018, 0.36, 6), twigMat);
+            armL.position.set(-0.32, 0.72, 0);
+            armL.rotation.z = 1.1;
+            var armR = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.018, 0.36, 6), twigMat);
+            armR.position.set(0.32, 0.72, 0);
+            armR.rotation.z = -1.1;
+            snowmanGroup.add(armL, armR);
+
+            var snowmanHitBox = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.45, 0.48, 1.5, 10),
+                new THREE.MeshBasicMaterial({ visible: false })
+            );
+            snowmanHitBox.position.y = 0.72;
+            snowmanGroup.add(snowmanHitBox);
+
+            var snowmanBounce = 0;
+
+            /* =================================================================
+               8. COZY WOODEN CABIN WITH CHIMNEY SMOKE
+               ================================================================= */
+            var cabinGroup = new THREE.Group();
+            cabinGroup.position.set(-1.55, FLOOR_Y + 0.16, -0.58);
+            cabinGroup.rotation.y = 0.52;
+            interiorGroup.add(cabinGroup);
+
+            var logMat = new THREE.MeshStandardMaterial({ color: 0x5c3621, roughness: 0.85 });
+            var roofMat = new THREE.MeshStandardMaterial({ color: 0x3b2214, roughness: 0.8 });
+            var stoneMat = new THREE.MeshStandardMaterial({ color: 0x5a5f66, roughness: 0.9 });
+            var windowMat = new THREE.MeshStandardMaterial({
+                color: 0xffd27d,
+                emissive: 0xe69c38,
+                emissiveIntensity: MOODS.twilight.cabinGlow,
+                roughness: 0.25
+            });
+
+            var cabinBody = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.76, 0.95), logMat);
+            cabinBody.position.y = 0.38;
+            cabinGroup.add(cabinBody);
+
+            var roofBase = new THREE.Mesh(new THREE.ConeGeometry(0.95, 0.65, 4), roofMat);
+            roofBase.position.y = 1.05;
+            roofBase.rotation.y = Math.PI / 4;
+            roofBase.scale.set(1.12, 1, 0.95);
+            cabinGroup.add(roofBase);
+
+            var roofSnow = new THREE.Mesh(new THREE.ConeGeometry(0.98, 0.42, 4), smSnowMat);
+            roofSnow.position.y = 1.18;
+            roofSnow.rotation.y = Math.PI / 4;
+            roofSnow.scale.set(1.12, 1, 0.95);
+            cabinGroup.add(roofSnow);
+
+            var chimney = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.55, 0.22), stoneMat);
+            chimney.position.set(0.32, 1.16, -0.18);
+            cabinGroup.add(chimney);
+
+            var winFront = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.28), windowMat);
+            winFront.position.set(-0.24, 0.42, 0.482);
+            var winSide = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.26), windowMat);
+            winSide.rotation.y = Math.PI / 2;
+            winSide.position.set(0.582, 0.42, 0.12);
+            var door = new THREE.Mesh(
+                new THREE.BoxGeometry(0.24, 0.42, 0.04),
+                new THREE.MeshStandardMaterial({ color: 0x3b1f10, roughness: 0.9 })
+            );
+            door.position.set(0.24, 0.21, 0.475);
+            cabinGroup.add(winFront, winSide, door);
+
+            var hearthLight = new THREE.PointLight(0xe59b42, 0.85, 4.5, 2);
+            hearthLight.position.set(0, 0.48, 0.85);
+            cabinGroup.add(hearthLight);
+
+            var cabinHitBox = new THREE.Mesh(
+                new THREE.BoxGeometry(1.4, 1.5, 1.25),
+                new THREE.MeshBasicMaterial({ visible: false })
+            );
+            cabinHitBox.position.y = 0.72;
+            cabinGroup.add(cabinHitBox);
+
+            var hearthBoost = true;
+
+            var smokePuffs = [];
+            for (var spIdx = 0; spIdx < 8; spIdx++) {
+                var sp = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: smokeTex,
+                    transparent: true,
+                    opacity: 0.45,
+                    depthWrite: false
+                }));
+                sp.position.set(0.32, 1.48 + spIdx * 0.24, -0.18);
+                sp.scale.setScalar(0.18 + spIdx * 0.06);
+                cabinGroup.add(sp);
+                smokePuffs.push({ sprite: sp, progress: spIdx / 8 });
+            }
+
+            /* =================================================================
+               9. MINIATURE TOY TRAIN & PUFFING STEAM
+               ================================================================= */
+            var TRACK_RADIUS = 2.68;
+            var trackGroup = new THREE.Group();
+            trackGroup.position.y = FLOOR_Y + 0.18;
+            interiorGroup.add(trackGroup);
+
+            var railMat = new THREE.MeshStandardMaterial({ color: 0x7c828c, roughness: 0.35, metalness: 0.8 });
+            var tieMat = new THREE.MeshStandardMaterial({ color: 0x472d1c, roughness: 0.9 });
+
+            [TRACK_RADIUS - 0.11, TRACK_RADIUS + 0.11].forEach(function (rr) {
+                var rail = new THREE.Mesh(new THREE.TorusGeometry(rr, 0.018, 6, 64), railMat);
+                rail.rotation.x = Math.PI / 2;
+                trackGroup.add(rail);
+            });
+            for (var ti = 0; ti < 44; ti++) {
+                var ta = (ti / 44) * Math.PI * 2;
+                var tie = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.025, 0.32), tieMat);
+                tie.position.set(Math.cos(ta) * TRACK_RADIUS, -0.01, Math.sin(ta) * TRACK_RADIUS);
+                tie.rotation.y = -ta;
+                trackGroup.add(tie);
+            }
+
+            function buildTrainCar(colorHex, isLoco) {
+                var car = new THREE.Group();
+                var bodyMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.42, metalness: 0.25 });
+                var darkMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1f, roughness: 0.5, metalness: 0.5 });
+
+                if (isLoco) {
+                    var boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.34, 12), bodyMat);
+                    boiler.rotation.x = Math.PI / 2;
+                    boiler.position.set(0, 0.16, 0.06);
+                    var cab = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.26, 0.22), bodyMat);
+                    cab.position.set(0, 0.21, -0.14);
+                    var stack = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.028, 0.14, 10), darkMat);
+                    stack.position.set(0, 0.30, 0.16);
+                    var lamp = new THREE.Mesh(
+                        new THREE.SphereGeometry(0.032, 8, 8),
+                        new THREE.MeshBasicMaterial({ color: 0xffe49c })
+                    );
+                    lamp.position.set(0, 0.19, 0.24);
+                    car.add(boiler, cab, stack, lamp);
+                } else {
+                    var box = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.20, 0.38), bodyMat);
+                    box.position.y = 0.18;
+                    var roof = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.04, 0.41), darkMat);
+                    roof.position.y = 0.29;
+                    var win = new THREE.Mesh(
+                        new THREE.BoxGeometry(0.23, 0.08, 0.24),
+                        new THREE.MeshBasicMaterial({ color: 0xfad282 })
+                    );
+                    win.position.y = 0.21;
+                    car.add(box, roof, win);
+                }
+
+                var wGeo = new THREE.CylinderGeometry(0.055, 0.055, 0.26, 10);
+                wGeo.rotateZ(Math.PI / 2);
+                [-0.12, 0.12].forEach(function (wz) {
+                    var w = new THREE.Mesh(wGeo, darkMat);
+                    w.position.set(0, 0.055, wz);
+                    car.add(w);
+                });
+                return car;
+            }
+
+            var trainCars = [
+                buildTrainCar(0xb91c1c, true),
+                buildTrainCar(0x15803d, false),
+                buildTrainCar(0xd97706, false)
+            ];
+            trainCars.forEach(function (c) { trackGroup.add(c); });
+
+            var trainSteam = [];
+            for (var ts = 0; ts < 6; ts++) {
+                var tsp = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: smokeTex,
+                    transparent: true,
+                    opacity: 0.45,
+                    depthWrite: false
+                }));
+                trackGroup.add(tsp);
+                trainSteam.push({ sprite: tsp, progress: ts / 6 });
+            }
+
+            /* =================================================================
+               10. LANTERN POSTS & SWIRLING FIREFLY SPARKLES
+               ================================================================= */
+            var lanterns = [];
+            var lanternCoords = [
+                [-0.55, 1.65],
+                [1.95, 0.15],
+                [-1.12, 0.65],
+                [0.85, -1.72]
+            ];
+            lanternCoords.forEach(function (lc, idx) {
+                var lp = new THREE.Group();
+                lp.position.set(lc[0], FLOOR_Y + 0.16, lc[1]);
+                var pole = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.025, 0.036, 0.88, 8),
+                    new THREE.MeshStandardMaterial({ color: 0x22262e, metalness: 0.75, roughness: 0.35 })
+                );
+                pole.position.y = 0.44;
+                var bulbMat = new THREE.MeshStandardMaterial({
+                    color: 0xffebb0,
+                    emissive: 0xffbe55,
+                    emissiveIntensity: 1.1,
+                    roughness: 0.2
+                });
+                var bulb = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 10), bulbMat);
+                bulb.position.y = 0.92;
+                var cap = new THREE.Mesh(
+                    new THREE.ConeGeometry(0.11, 0.09, 6),
+                    new THREE.MeshStandardMaterial({ color: 0x1e222a, metalness: 0.7, roughness: 0.4 })
+                );
+                cap.position.y = 1.01;
+                var halo = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: glowTex,
+                    color: 0xffcf70,
+                    transparent: true,
+                    opacity: 0.5,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                }));
+                halo.position.y = 0.92;
+                halo.scale.set(0.65, 0.65, 1);
+                lp.add(pole, bulb, cap, halo);
+                interiorGroup.add(lp);
+                lanterns.push({ mat: bulbMat, halo: halo, phase: idx * 1.6 });
+            });
+
+            var fireflies = [];
+            for (var f = 0; f < 20; f++) {
+                var fCol = f % 2 === 0 ? 0xfde68a : 0x7dd3fc;
+                var spr = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: glowTex,
+                    color: fCol,
+                    transparent: true,
+                    opacity: 0.75,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                }));
+                var sz = 0.16 + Math.random() * 0.14;
+                spr.scale.set(sz, sz, 1);
+                interiorGroup.add(spr);
+                fireflies.push({
+                    sprite: spr,
+                    baseRadius: 1.3 + Math.random() * 1.6,
+                    baseY: FLOOR_Y + 0.8 + Math.random() * 3.6,
+                    speed: 0.35 + Math.random() * 0.45,
+                    phase: Math.random() * Math.PI * 2,
+                    dir: f % 2 === 0 ? 1 : -1
+                });
+            }
+
+            /* =================================================================
+               11. 5 INTERACTIVE HINGED 3D GIFT BOXES (HEART, STAR, BELL)
+               ================================================================= */
+            var gifts = [];
+            var giftHitMeshes = [];
+
+            function createHeartGeometry() {
+                var shape = new THREE.Shape();
+                shape.moveTo(0, 0.12);
+                shape.bezierCurveTo(0, 0.18, -0.13, 0.28, -0.22, 0.14);
+                shape.bezierCurveTo(-0.30, 0.01, -0.18, -0.18, 0, -0.28);
+                shape.bezierCurveTo(0.18, -0.18, 0.30, 0.01, 0.22, 0.14);
+                shape.bezierCurveTo(0.13, 0.28, 0, 0.18, 0, 0.12);
+                var geo = new THREE.ExtrudeGeometry(shape, {
+                    depth: 0.1,
+                    bevelEnabled: true,
+                    bevelSegments: 2,
+                    steps: 1,
+                    bevelSize: 0.025,
+                    bevelThickness: 0.025
+                });
+                geo.center();
+                return geo;
+            }
+            var heartGeo = createHeartGeometry();
+
+            function createGiftBox(cfg) {
+                var root = new THREE.Group();
+                root.position.set(cfg.pos[0], FLOOR_Y + 0.16, cfg.pos[2]);
+                root.rotation.y = cfg.rotY;
+
+                var w = cfg.w, h = cfg.h, d = cfg.d;
+                var bodyH = h * 0.76;
+                var lidH = h * 0.26;
+
+                var boxMat = new THREE.MeshStandardMaterial({
+                    color: cfg.boxColor,
+                    roughness: 0.36,
+                    metalness: 0.2
+                });
+                var ribMat = new THREE.MeshStandardMaterial({
+                    color: cfg.ribbonColor,
+                    emissive: cfg.ribbonColor,
+                    emissiveIntensity: 0.18,
+                    roughness: 0.22,
+                    metalness: 0.8
+                });
+
+                var body = new THREE.Mesh(new THREE.BoxGeometry(w, bodyH, d), boxMat);
+                body.position.y = bodyH / 2;
+                root.add(body);
+
+                var innerGlow = new THREE.Mesh(
+                    new THREE.PlaneGeometry(w * 0.84, d * 0.84),
+                    new THREE.MeshBasicMaterial({ color: cfg.surpriseColor })
+                );
+                innerGlow.rotation.x = -Math.PI / 2;
+                innerGlow.position.y = bodyH + 0.005;
+                root.add(innerGlow);
+
+                var ribW = w * 0.18;
+                var rib1 = new THREE.Mesh(new THREE.BoxGeometry(ribW, bodyH + 0.015, d + 0.02), ribMat);
+                rib1.position.y = bodyH / 2;
+                var rib2 = new THREE.Mesh(new THREE.BoxGeometry(w + 0.02, bodyH + 0.015, ribW), ribMat);
+                rib2.position.y = bodyH / 2;
+                root.add(rib1, rib2);
+
+                // Hinged lid pivoting from rear edge
+                var lidPivot = new THREE.Group();
+                lidPivot.position.set(0, bodyH, -d / 2);
+                root.add(lidPivot);
+
+                var lidMesh = new THREE.Mesh(new THREE.BoxGeometry(w * 1.07, lidH, d * 1.07), boxMat);
+                lidMesh.position.set(0, lidH / 2, d / 2);
+                lidPivot.add(lidMesh);
+
+                var lRib1 = new THREE.Mesh(new THREE.BoxGeometry(ribW, lidH + 0.02, d * 1.09), ribMat);
+                lRib1.position.set(0, lidH / 2, d / 2);
+                var lRib2 = new THREE.Mesh(new THREE.BoxGeometry(w * 1.09, lidH + 0.02, ribW), ribMat);
+                lRib2.position.set(0, lidH / 2, d / 2);
+                lidPivot.add(lRib1, lRib2);
+
+                // 3D sculpted bow
+                var bowGroup = new THREE.Group();
+                bowGroup.position.set(0, lidH + 0.04, d / 2);
+                var loopGeo = new THREE.TorusGeometry(w * 0.14, w * 0.036, 8, 18);
+                for (var bi = 0; bi < 4; bi++) {
+                    var loop = new THREE.Mesh(loopGeo, ribMat);
+                    var ba = (bi * Math.PI) / 2 + Math.PI / 4;
+                    loop.position.set(Math.cos(ba) * w * 0.11, w * 0.04, Math.sin(ba) * w * 0.11);
+                    loop.rotation.set(Math.PI / 2.6, ba, 0);
+                    bowGroup.add(loop);
+                }
+                lidPivot.add(bowGroup);
+
+                // Floating keepsake (heart, star, or bell)
+                var keepsake = new THREE.Group();
+                var kMat = new THREE.MeshStandardMaterial({
+                    color: cfg.surpriseColor,
+                    emissive: cfg.surpriseColor,
+                    emissiveIntensity: 1.15,
+                    roughness: 0.18,
+                    metalness: 0.72
+                });
+
+                if (cfg.type === 'heart') {
+                    var hm = new THREE.Mesh(heartGeo, kMat);
+                    hm.scale.setScalar(0.95);
+                    keepsake.add(hm);
+                } else if (cfg.type === 'bell') {
+                    var bellBody = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.24, 14), kMat);
+                    bellBody.position.y = 0.02;
+                    var bellRim = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.025, 8, 18), kMat);
+                    bellRim.rotation.x = Math.PI / 2;
+                    bellRim.position.y = -0.1;
+                    var clapper = new THREE.Mesh(new THREE.SphereGeometry(0.045, 8, 8), kMat);
+                    clapper.position.y = -0.13;
+                    keepsake.add(bellBody, bellRim, clapper);
+                } else {
+                    var st1 = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), kMat);
+                    st1.scale.set(0.75, 1.35, 0.75);
+                    var st2 = new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), kMat);
+                    st2.scale.set(1.35, 0.7, 0.7);
+                    keepsake.add(st1, st2);
+                }
+
+                var kHalo = new THREE.Sprite(new THREE.SpriteMaterial({
+                    map: glowTex,
+                    color: cfg.surpriseColor,
+                    transparent: true,
+                    opacity: 0.75,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                }));
+                kHalo.scale.set(0.9, 0.9, 1);
+                keepsake.add(kHalo);
+                keepsake.position.y = bodyH * 0.55;
+                keepsake.scale.setScalar(0.001);
+                root.add(keepsake);
+
+                interiorGroup.add(root);
+
+                var giftData = {
+                    root: root,
+                    lidPivot: lidPivot,
+                    keepsake: keepsake,
+                    baseY: bodyH * 0.55,
+                    bodyH: bodyH,
+                    targetY: bodyH + 0.95,
+                    isOpen: false,
+                    openProgress: 0,
+                    surpriseColor: cfg.surpriseColor,
+                    phase: Math.random() * Math.PI * 2
+                };
+
+                [body, rib1, rib2, lidMesh, lRib1, lRib2].forEach(function (m) {
+                    m.userData.gift = giftData;
+                    giftHitMeshes.push(m);
+                });
+                gifts.push(giftData);
+            }
+
+            [
+                { pos: [-0.35, 0, 1.65], rotY: 0.25, w: 0.56, h: 0.52, d: 0.56, boxColor: 0xb91c1c, ribbonColor: 0xfde047, type: 'heart', surpriseColor: 0xff4d79 },
+                { pos: [1.55, 0, -0.35], rotY: -0.9, w: 0.58, h: 0.56, d: 0.58, boxColor: 0x047857, ribbonColor: 0xfde68a, type: 'star', surpriseColor: 0xfde047 },
+                { pos: [-1.18, 0, 0.92], rotY: 0.72, w: 0.50, h: 0.46, d: 0.50, boxColor: 0x1d4ed8, ribbonColor: 0xfbbf24, type: 'bell', surpriseColor: 0x7dd3fc },
+                { pos: [0.55, 0, -1.35], rotY: 2.35, w: 0.54, h: 0.50, d: 0.54, boxColor: 0xd97706, ribbonColor: 0xfffbeb, type: 'heart', surpriseColor: 0xfef08a },
+                { pos: [-0.62, 0, -1.48], rotY: 3.1, w: 0.48, h: 0.45, d: 0.48, boxColor: 0x9f1239, ribbonColor: 0xfde68a, type: 'star', surpriseColor: 0xfb7185 }
+            ].forEach(createGiftBox);
+
+            /* =================================================================
+               12. SPARK/CONFETTI BURSTS & SPIRALING LIGHT RIBBONS
+               ================================================================= */
+            var sparkBursts = [];
+            var ribbons = [];
+
+            function spawnBurst(origin, colorHex) {
+                var count = 52;
+                var pos = new Float32Array(count * 3);
+                var col = new Float32Array(count * 3);
+                var vel = [];
+                var palette = [
+                    new THREE.Color(0xfde047),
+                    new THREE.Color(0xfbbf24),
+                    new THREE.Color(0xffffff),
+                    new THREE.Color(colorHex)
+                ];
+
+                for (var i = 0; i < count; i++) {
+                    pos[i * 3] = origin.x;
+                    pos[i * 3 + 1] = origin.y + 0.4;
+                    pos[i * 3 + 2] = origin.z;
+                    var a = Math.random() * Math.PI * 2;
+                    var spd = 0.025 + Math.random() * 0.06;
+                    vel.push({ x: Math.cos(a) * spd, y: 0.065 + Math.random() * 0.085, z: Math.sin(a) * spd });
+                    var c = palette[Math.floor(Math.random() * palette.length)];
+                    col[i * 3] = c.r;
+                    col[i * 3 + 1] = c.g;
+                    col[i * 3 + 2] = c.b;
+                }
+                var geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+                geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+                var pts = new THREE.Points(geo, new THREE.PointsMaterial({
+                    size: 0.16,
+                    map: glowTex,
+                    vertexColors: true,
+                    transparent: true,
+                    opacity: 1,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                }));
+                interiorGroup.add(pts);
+                sparkBursts.push({ pts: pts, vel: vel, life: 1.0 });
+            }
+
+            function launchRibbon(origin, colorHex) {
+                var segs = 28;
+                var pos = new Float32Array(segs * 3);
+                for (var i = 0; i < segs; i++) {
+                    pos[i * 3] = origin.x;
+                    pos[i * 3 + 1] = origin.y + 0.4;
+                    pos[i * 3 + 2] = origin.z;
+                }
+                var geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+                var pts = new THREE.Points(geo, new THREE.PointsMaterial({
+                    size: 0.14,
+                    map: glowTex,
+                    color: colorHex,
+                    transparent: true,
+                    opacity: 0.9,
+                    depthWrite: false,
+                    blending: THREE.AdditiveBlending
+                }));
+                interiorGroup.add(pts);
+                ribbons.push({
+                    pts: pts,
+                    segs: segs,
+                    progress: 0,
+                    startAngle: Math.atan2(origin.z, origin.x),
+                    startR: Math.max(0.8, Math.hypot(origin.x, origin.z))
+                });
+            }
+
+            /* =================================================================
+               13. FALLING SNOW WITH VORTEX & BACKGROUND BOKEH SNOW
+               ================================================================= */
+            var snowCount = 500;
+            var snowPos = new Float32Array(snowCount * 3);
+            var snowSpeed = new Float32Array(snowCount);
+            var snowPhase = new Float32Array(snowCount);
+
+            for (var si = 0; si < snowCount; si++) {
+                var sr2 = Math.cbrt(Math.random()) * (GLOBE_RADIUS - 0.35);
+                var sth = Math.random() * Math.PI * 2;
+                var sph = Math.acos(2 * Math.random() - 1);
+                snowPos[si * 3] = sr2 * Math.sin(sph) * Math.cos(sth);
+                snowPos[si * 3 + 1] = Math.max(FLOOR_Y + 0.25, sr2 * Math.cos(sph));
+                snowPos[si * 3 + 2] = sr2 * Math.sin(sph) * Math.sin(sth);
+                snowSpeed[si] = 0.008 + Math.random() * 0.014;
+                snowPhase[si] = Math.random() * Math.PI * 2;
+            }
+            var snowGeo = new THREE.BufferGeometry();
+            snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+            interiorGroup.add(new THREE.Points(snowGeo, new THREE.PointsMaterial({
+                size: 0.17,
+                map: snowTex,
+                color: 0xffffff,
+                transparent: true,
+                opacity: 0.88,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            })));
+
+            var bokehCount = 90;
+            var bokehPos = new Float32Array(bokehCount * 3);
+            var bokehSpeed = new Float32Array(bokehCount);
+            for (var bi2 = 0; bi2 < bokehCount; bi2++) {
+                bokehPos[bi2 * 3] = (Math.random() - 0.5) * 32;
+                bokehPos[bi2 * 3 + 1] = (Math.random() - 0.5) * 20;
+                bokehPos[bi2 * 3 + 2] = -6 - Math.random() * 14;
+                bokehSpeed[bi2] = 0.008 + Math.random() * 0.015;
+            }
+            var bokehGeo = new THREE.BufferGeometry();
+            bokehGeo.setAttribute('position', new THREE.BufferAttribute(bokehPos, 3));
+            scene.add(new THREE.Points(bokehGeo, new THREE.PointsMaterial({
+                size: 0.72,
+                map: snowTex,
+                color: 0xe6f2ff,
+                transparent: true,
+                opacity: 0.34,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            })));
+
+            var snowVortex = 0;
+
+            /* =================================================================
+               14. WEB AUDIO MUSIC BOX (JINGLE BELLS & WE WISH YOU A MERRY XMAS)
+               ================================================================= */
+            var audioCtx = null;
+            var musicStarted = false;
+            var noteIdx = 0;
+
+            var CHRISTMAS_MELODY = [
+                [659.25, 0.28], [659.25, 0.28], [659.25, 0.56],
+                [659.25, 0.28], [659.25, 0.28], [659.25, 0.56],
+                [659.25, 0.28], [783.99, 0.28], [523.25, 0.38], [587.33, 0.18], [659.25, 0.85],
+                [698.46, 0.28], [698.46, 0.28], [698.46, 0.38], [698.46, 0.18],
+                [698.46, 0.28], [659.25, 0.28], [659.25, 0.28], [659.25, 0.18],
+                [659.25, 0.28], [587.33, 0.28], [587.33, 0.28], [659.25, 0.28], [587.33, 0.52], [783.99, 0.58],
+                [523.25, 0.32], [698.46, 0.32], [698.46, 0.18], [783.99, 0.18], [698.46, 0.18], [659.25, 0.18],
+                [587.33, 0.32], [587.33, 0.32], [587.33, 0.32],
+                [783.99, 0.32], [783.99, 0.18], [880.00, 0.18], [783.99, 0.18], [698.46, 0.18],
+                [659.25, 0.32], [523.25, 0.32], [523.25, 0.32],
+                [880.00, 0.32], [880.00, 0.18], [932.33, 0.18], [880.00, 0.18], [783.99, 0.18],
+                [698.46, 0.32], [587.33, 0.32], [523.25, 0.18], [523.25, 0.18],
+                [587.33, 0.32], [783.99, 0.32], [659.25, 0.32], [698.46, 0.85]
+            ];
+
+            function playMusicBoxNote(freq, dur) {
+                if (!audioCtx || audioCtx.state !== 'running') return;
+                var now = audioCtx.currentTime;
+                var osc = audioCtx.createOscillator();
+                var harmonic = audioCtx.createOscillator();
+                var gain = audioCtx.createGain();
+                var harmGain = audioCtx.createGain();
+
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, now);
+                harmonic.type = 'triangle';
+                harmonic.frequency.setValueAtTime(freq * 2, now);
+
+                gain.gain.setValueAtTime(0.0001, now);
+                gain.gain.exponentialRampToValueAtTime(0.045, now + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + dur * 2.1);
+
+                harmGain.gain.setValueAtTime(0.0001, now);
+                harmGain.gain.exponentialRampToValueAtTime(0.012, now + 0.015);
+                harmGain.gain.exponentialRampToValueAtTime(0.0001, now + dur * 1.1);
+
+                osc.connect(gain);
+                harmonic.connect(harmGain);
+                gain.connect(audioCtx.destination);
+                harmGain.connect(audioCtx.destination);
+
+                osc.start(now);
+                harmonic.start(now);
+                osc.stop(now + dur * 2.2);
+                harmonic.stop(now + dur * 1.2);
+            }
+
+            function scheduleNextNote() {
+                if (!musicStarted) return;
+                var note = CHRISTMAS_MELODY[noteIdx];
+                playMusicBoxNote(note[0], note[1]);
+                noteIdx = (noteIdx + 1) % CHRISTMAS_MELODY.length;
+                setTimeout(scheduleNextNote, note[1] * 1000 + 35);
+            }
+
+            function unlockAudio() {
+                try {
+                    if (!audioCtx) {
+                        var AC = window.AudioContext || window.webkitAudioContext;
+                        if (AC) audioCtx = new AC();
+                    }
+                    if (audioCtx && audioCtx.state === 'suspended') {
+                        audioCtx.resume();
+                    }
+                    if (audioCtx && !musicStarted) {
+                        musicStarted = true;
+                        scheduleNextNote();
+                    }
+                } catch (e) {}
+            }
+
+            function playChime(notes) {
+                try {
+                    unlockAudio();
+                    if (!audioCtx) return;
+                    var now = audioCtx.currentTime;
+                    notes.forEach(function (freq, idx) {
+                        var osc = audioCtx.createOscillator();
+                        var gain = audioCtx.createGain();
+                        osc.type = 'sine';
+                        osc.frequency.setValueAtTime(freq, now + idx * 0.07);
+                        gain.gain.setValueAtTime(0.0001, now + idx * 0.07);
+                        gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.07 + 0.02);
+                        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.07 + 0.9);
+                        osc.connect(gain);
+                        gain.connect(audioCtx.destination);
+                        osc.start(now + idx * 0.07);
+                        osc.stop(now + idx * 0.07 + 0.95);
+                    });
+                } catch (e) {}
+            }
+
+            /* =================================================================
+               15. UNIFIED POINTER, TOUCH, PINCH-TO-ZOOM, SHAKE & RAYCASTER
+               ================================================================= */
+            var raycaster = new THREE.Raycaster();
+            var pointer = new THREE.Vector2();
+            var isDragging = false;
+            var downX = 0, downY = 0, downTime = 0;
+            var lastX = 0, lastY = 0;
+            var lastTapTime = 0;
+            var twinkleWave = -1;
+            var harmonyPulse = 0;
+            var pinchStartDist = 0;
+            var pinchStartRadius = targetRadius;
+
+            function handleTap(clientX, clientY) {
+                pointer.x = (clientX / window.innerWidth) * 2 - 1;
+                pointer.y = -(clientY / window.innerHeight) * 2 + 1;
+                raycaster.setFromCamera(pointer, camera);
+
+                // 1. Gift Boxes
+                var giftHits = raycaster.intersectObjects(giftHitMeshes, false);
+                if (giftHits.length > 0) {
+                    var g = giftHits[0].object.userData.gift;
+                    g.isOpen = !g.isOpen;
+                    playChime(g.isOpen ? [523.25, 659.25, 783.99, 1046.5] : [659.25, 523.25]);
+                    spawnBurst(g.root.position, g.surpriseColor);
+                    if (g.isOpen) {
+                        launchRibbon(g.root.position, g.surpriseColor);
+                        harmonyPulse = 0.85;
+                    }
+                    lastTapTime = 0;
+                    return;
+                }
+
+                // 2. Snowman
+                if (raycaster.intersectObject(snowmanHitBox, false).length > 0) {
+                    snowmanBounce = 1.0;
+                    playChime([587.33, 739.99, 880.0]);
+                    spawnBurst(new THREE.Vector3(snowmanGroup.position.x, snowmanGroup.position.y + 0.15, snowmanGroup.position.z), 0xe2e8f0);
+                    lastTapTime = 0;
+                    return;
+                }
+
+                // 3. Cabin
+                if (raycaster.intersectObject(cabinHitBox, false).length > 0) {
+                    hearthBoost = !hearthBoost;
+                    playChime([392.0, 493.88, 587.33]);
+                    spawnBurst(new THREE.Vector3(cabinGroup.position.x, cabinGroup.position.y + 0.4, cabinGroup.position.z), 0xffb347);
+                    lastTapTime = 0;
+                    return;
+                }
+
+                // 4. Star Topper
+                if (raycaster.intersectObject(starHitBox, false).length > 0) {
+                    twinkleWave = 0;
+                    harmonyPulse = 1.0;
+                    playChime([783.99, 987.77, 1174.66, 1567.98]);
+                    spawnBurst(new THREE.Vector3(treeGroup.position.x, treeGroup.position.y + TREE_H + 0.2, treeGroup.position.z), 0xfde68a);
+                    lastTapTime = 0;
+                    return;
+                }
+
+                // 5. Double-tap sky to toggle twilight blue <-> warm golden evening
+                var now = performance.now();
+                if (now - lastTapTime < 340) {
+                    isGoldenMood = !isGoldenMood;
+                    playChime([440.0, 554.37, 659.25]);
+                    lastTapTime = 0;
+                } else {
+                    lastTapTime = now;
+                }
+            }
+
+            var dom = renderer.domElement;
+
+            dom.addEventListener('pointerdown', function (e) {
+                if (e.pointerType === 'touch') return; // Handled via touch events for pinch support
+                unlockAudio();
+                isDragging = true;
+                downX = lastX = e.clientX;
+                downY = lastY = e.clientY;
+                downTime = performance.now();
+                pauseAutoRotate();
+            }, false);
+
+            dom.addEventListener('pointermove', function (e) {
+                if (!isDragging || e.pointerType === 'touch') return;
+                var dx = e.clientX - lastX;
+                var dy = e.clientY - lastY;
+                if (Math.hypot(dx, dy) > 16) snowVortex = Math.min(1.8, snowVortex + 0.14);
+                targetTheta -= dx * 0.0075;
+                targetPhi = Math.max(MIN_PHI, Math.min(MAX_PHI, targetPhi - dy * 0.006));
+                lastX = e.clientX;
+                lastY = e.clientY;
+                pauseAutoRotate();
+            }, false);
+
+            dom.addEventListener('pointerup', function (e) {
+                if (e.pointerType === 'touch') return;
+                isDragging = false;
+                if (Math.hypot(e.clientX - downX, e.clientY - downY) < 10 && performance.now() - downTime < 400) {
+                    handleTap(e.clientX, e.clientY);
+                }
+            }, false);
+
+            dom.addEventListener('wheel', function (e) {
+                e.preventDefault();
+                targetRadius = Math.max(MIN_RADIUS, Math.min(MAX_RADIUS, targetRadius + e.deltaY * 0.012));
+                pauseAutoRotate();
+            }, { passive: false });
+
+            dom.addEventListener('touchstart', function (e) {
+                unlockAudio();
+                pauseAutoRotate();
+                if (e.touches.length === 1) {
+                    isDragging = true;
+                    downX = lastX = e.touches[0].clientX;
+                    downY = lastY = e.touches[0].clientY;
+                    downTime = performance.now();
+                } else if (e.touches.length === 2) {
+                    isDragging = false;
+                    var dx = e.touches[0].clientX - e.touches[1].clientX;
+                    var dy = e.touches[0].clientY - e.touches[1].clientY;
+                    pinchStartDist = Math.hypot(dx, dy);
+                    pinchStartRadius = targetRadius;
+                }
+            }, { passive: true });
+
+            dom.addEventListener('touchmove', function (e) {
+                e.preventDefault();
+                pauseAutoRotate();
+                if (e.touches.length === 1 && isDragging) {
+                    var tx = e.touches[0].clientX;
+                    var ty = e.touches[0].clientY;
+                    var dx = tx - lastX;
+                    var dy = ty - lastY;
+                    if (Math.hypot(dx, dy) > 15) snowVortex = Math.min(1.8, snowVortex + 0.16);
+                    targetTheta -= dx * 0.0085;
+                    targetPhi = Math.max(MIN_PHI, Math.min(MAX_PHI, targetPhi - dy * 0.0065));
+                    lastX = tx;
+                    lastY = ty;
+                } else if (e.touches.length === 2 && pinchStartDist > 0) {
+                    var pdx = e.touches[0].clientX - e.touches[1].clientX;
+                    var pdy = e.touches[0].clientY - e.touches[1].clientY;
+                    var dist = Math.hypot(pdx, pdy);
+                    targetRadius = Math.max(MIN_RADIUS, Math.min(MAX_RADIUS, pinchStartRadius * (pinchStartDist / dist)));
+                }
+            }, { passive: false });
+
+            dom.addEventListener('touchend', function (e) {
+                if (e.touches.length === 0) {
+                    isDragging = false;
+                    var touch = e.changedTouches[0];
+                    if (touch && Math.hypot(touch.clientX - downX, touch.clientY - downY) < 12 && performance.now() - downTime < 420) {
+                        handleTap(touch.clientX, touch.clientY);
+                    }
+                }
+            }, { passive: true });
+
+            if (window.DeviceMotionEvent) {
+                window.addEventListener('devicemotion', function (e) {
+                    var acc = e.accelerationIncludingGravity;
+                    if (!acc) return;
+                    var mag = Math.hypot(acc.x || 0, acc.y || 0, acc.z || 0);
+                    if (mag > 18) {
+                        snowVortex = Math.min(2.0, snowVortex + 0.45);
+                    }
+                }, true);
+            }
+
+            /* =================================================================
+               16. ANIMATION LOOP & RESIZE
+               ================================================================= */
+            var clock = new THREE.Clock();
+            var idleTime = 0;
+            var autoGiftIdx = 0;
+            var nextAutoShowcase = 5.5;
+
+            function animate() {
+                requestAnimationFrame(animate);
+                var dt = Math.min(0.05, clock.getDelta());
+                var elapsed = clock.getElapsedTime();
+
+                updateCameraFromOrbit(dt);
+
+                // Smooth twilight blue <-> warm golden mood transition
+                moodLerp += ((isGoldenMood ? 1 : 0) - moodLerp) * 0.04;
+                scene.background.lerpColors(MOODS.twilight.bg, MOODS.golden.bg, moodLerp);
+                scene.fog.color.lerpColors(MOODS.twilight.fog, MOODS.golden.fog, moodLerp);
+                ambientLight.color.lerpColors(MOODS.twilight.ambientColor, MOODS.golden.ambientColor, moodLerp);
+                ambientLight.intensity = THREE.MathUtils.lerp(MOODS.twilight.ambientIntensity, MOODS.golden.ambientIntensity, moodLerp);
+                keyLight.color.lerpColors(MOODS.twilight.keyColor, MOODS.golden.keyColor, moodLerp);
+                keyLight.intensity = THREE.MathUtils.lerp(MOODS.twilight.keyIntensity, MOODS.golden.keyIntensity, moodLerp);
+                rimLight.color.lerpColors(MOODS.twilight.rimColor, MOODS.golden.rimColor, moodLerp);
+                rimLight.intensity = THREE.MathUtils.lerp(MOODS.twilight.rimIntensity, MOODS.golden.rimIntensity, moodLerp);
+                uplight.intensity = THREE.MathUtils.lerp(MOODS.twilight.uplightIntensity, MOODS.golden.uplightIntensity, moodLerp);
+
+                // Automatic idle showcase sequence for gift boxes
+                idleTime += dt;
+                if (idleTime > nextAutoShowcase) {
+                    var ag = gifts[autoGiftIdx % gifts.length];
+                    autoGiftIdx++;
+                    ag.isOpen = !ag.isOpen;
+                    spawnBurst(ag.root.position, ag.surpriseColor);
+                    if (ag.isOpen) {
+                        launchRibbon(ag.root.position, ag.surpriseColor);
+                        harmonyPulse = 0.7;
+                    }
+                    nextAutoShowcase = idleTime + 6.5 + Math.random() * 2.0;
+                }
+
+                // Toy train circling the track + steam trail
+                var trainAngleBase = elapsed * 0.42;
+                trainCars.forEach(function (car, idx) {
+                    var a = trainAngleBase - idx * 0.21;
+                    car.position.set(Math.cos(a) * TRACK_RADIUS, 0, Math.sin(a) * TRACK_RADIUS);
+                    car.rotation.y = -a;
+                });
+
+                trainSteam.forEach(function (p) {
+                    p.progress += dt * 0.72;
+                    if (p.progress > 1) p.progress -= 1;
+                    var trailAngle = trainAngleBase - p.progress * 0.24;
+                    p.sprite.position.set(
+                        Math.cos(trailAngle) * TRACK_RADIUS + Math.sin(elapsed * 2 + p.progress * 4) * 0.04,
+                        0.36 + p.progress * 0.62,
+                        Math.sin(trailAngle) * TRACK_RADIUS + Math.cos(elapsed * 2 + p.progress * 4) * 0.04
+                    );
+                    var sc = 0.08 + p.progress * 0.24;
+                    p.sprite.scale.set(sc, sc, 1);
+                    p.sprite.material.opacity = Math.sin(p.progress * Math.PI) * 0.42;
+                });
+
+                // Waving aurora ribbons
+                auroraRibbons.forEach(function (ar) {
+                    var posAttr = ar.geo.attributes.position;
+                    for (var i = 0; i < posAttr.count; i++) {
+                        var vx = posAttr.getX(i);
+                        posAttr.setZ(i, Math.sin(vx * 0.16 + elapsed * 0.55 + ar.phase) * 1.65);
+                    }
+                    posAttr.needsUpdate = true;
+                    ar.mesh.position.y = ar.baseY + Math.sin(elapsed * 0.35 + ar.phase) * 0.45;
+                });
+
+                // Pulsing lantern posts
+                lanterns.forEach(function (l) {
+                    var pulse = 0.85 + Math.sin(elapsed * 2.2 + l.phase) * 0.22;
+                    l.mat.emissiveIntensity = 1.05 * pulse;
+                    l.halo.scale.set(0.65 * pulse, 0.65 * pulse, 1);
+                });
+
+                // Swirling firefly sparkles inside globe
+                fireflies.forEach(function (ff) {
+                    var fa = elapsed * ff.speed * ff.dir + ff.phase;
+                    var r = ff.baseRadius + Math.sin(elapsed * 0.9 + ff.phase) * 0.22;
+                    ff.sprite.position.set(
+                        Math.cos(fa) * r,
+                        ff.baseY + Math.sin(elapsed * 1.4 + ff.phase) * 0.32,
+                        Math.sin(fa) * r
+                    );
+                    ff.sprite.material.opacity = 0.35 + Math.sin(elapsed * 3.1 + ff.phase) * 0.42;
+                });
+
+                // Cabin hearth & curling chimney smoke
+                var targetWin = hearthBoost ? 1.25 : 0.35;
+                windowMat.emissiveIntensity += (targetWin - windowMat.emissiveIntensity) * 0.08;
+                hearthLight.intensity = hearthBoost ? (0.85 + Math.sin(elapsed * 6.5) * 0.12) : 0.15;
+                smokePuffs.forEach(function (spObj) {
+                    spObj.progress += dt * (hearthBoost ? 0.24 : 0.12);
+                    if (spObj.progress > 1) spObj.progress -= 1;
+                    var p = spObj.progress;
+                    spObj.sprite.position.set(
+                        0.32 + Math.sin(p * 4 + elapsed) * 0.14 + p * 0.28,
+                        1.48 + p * 1.85,
+                        -0.18 + Math.cos(p * 3 + elapsed) * 0.1
+                    );
+                    spObj.sprite.scale.setScalar(0.16 + p * 0.42);
+                    spObj.sprite.material.opacity = Math.sin(p * Math.PI) * (hearthBoost ? 0.42 : 0.22);
+                });
+
+                // Snowman joyful bounce & wiggle
+                if (snowmanBounce > 0.001) {
+                    snowmanBounce = Math.max(0, snowmanBounce - dt * 1.35);
+                    snowmanGroup.position.y = FLOOR_Y + 0.16 + Math.abs(Math.sin(snowmanBounce * Math.PI * 3)) * 0.28 * snowmanBounce;
+                    snowmanGroup.rotation.z = Math.sin(snowmanBounce * Math.PI * 6) * 0.18 * snowmanBounce;
+                } else {
+                    snowmanGroup.position.y = FLOOR_Y + 0.16;
+                    snowmanGroup.rotation.z = Math.sin(elapsed * 1.4) * 0.025;
+                }
+
+                // Hinged gift boxes elastic lid + floating spinning keepsakes
+                for (var gi = 0; gi < gifts.length; gi++) {
+                    var g = gifts[gi];
+                    var goal = g.isOpen ? 1 : 0;
+                    g.openProgress += (goal - g.openProgress) * 0.095;
+                    var overshoot = g.isOpen ? Math.sin(g.openProgress * Math.PI) * 0.12 : 0;
+                    g.lidPivot.rotation.x = -(g.openProgress + overshoot) * (Math.PI * 0.62);
+                    g.keepsake.position.y = THREE.MathUtils.lerp(g.baseY, g.targetY, g.openProgress) +
+                        (g.isOpen ? Math.sin(elapsed * 2.5 + g.phase) * 0.08 : 0);
+                    g.keepsake.scale.setScalar(Math.max(0.001, g.openProgress));
+                    g.keepsake.rotation.y = elapsed * 1.2 + g.phase;
+                }
+
+                // Spiraling light ribbons
+                for (var ri = ribbons.length - 1; ri >= 0; ri--) {
+                    var rb = ribbons[ri];
+                    rb.progress += dt * 0.42;
+                    if (rb.progress > 1.35) {
+                        interiorGroup.remove(rb.pts);
+                        rb.pts.geometry.dispose();
+                        rb.pts.material.dispose();
+                        ribbons.splice(ri, 1);
+                        continue;
+                    }
+                    var rAttr = rb.pts.geometry.attributes.position.array;
+                    for (var s = 0; s < rb.segs; s++) {
+                        var t = Math.max(0, Math.min(1, rb.progress - s * 0.015));
+                        var radius = THREE.MathUtils.lerp(rb.startR, 0.25, t);
+                        var angle = rb.startAngle + t * Math.PI * 4.5;
+                        rAttr[s * 3] = Math.cos(angle) * radius;
+                        rAttr[s * 3 + 1] = FLOOR_Y + 0.55 + t * 4.2;
+                        rAttr[s * 3 + 2] = Math.sin(angle) * radius;
+                    }
+                    rb.pts.geometry.attributes.position.needsUpdate = true;
+                    rb.pts.material.opacity = Math.max(0, 0.85 * (1 - Math.max(0, rb.progress - 0.72) / 0.63));
+                }
+
+                // Spark bursts
+                for (var bi = sparkBursts.length - 1; bi >= 0; bi--) {
+                    var b = sparkBursts[bi];
+                    b.life -= dt * 0.85;
+                    if (b.life <= 0) {
+                        interiorGroup.remove(b.pts);
+                        b.pts.geometry.dispose();
+                        b.pts.material.dispose();
+                        sparkBursts.splice(bi, 1);
+                        continue;
+                    }
+                    var bArr = b.pts.geometry.attributes.position.array;
+                    for (var j = 0; j < b.vel.length; j++) {
+                        b.vel[j].y -= 0.0028;
+                        bArr[j * 3] += b.vel[j].x;
+                        bArr[j * 3 + 1] += b.vel[j].y;
+                        bArr[j * 3 + 2] += b.vel[j].z;
+                    }
+                    b.pts.geometry.attributes.position.needsUpdate = true;
+                    b.pts.material.opacity = Math.max(0, b.life);
+                }
+
+                // Tree fairy lights & twinkle wave
+                if (twinkleWave >= 0) {
+                    twinkleWave += dt * 0.72;
+                    if (twinkleWave > 1.35) twinkleWave = -1;
+                }
+                harmonyPulse = Math.max(0, harmonyPulse - dt * 0.45);
+                treeGroup.rotation.y = elapsed * 0.1;
+
+                for (var oi = 0; oi < fairyOrbs.length; oi++) {
+                    var o = fairyOrbs[oi];
+                    var wave = Math.sin(elapsed * (o.speed + harmonyPulse * 3.0) + o.phase - o.t * 6.0);
+                    var boost = 0;
+                    if (twinkleWave >= 0) {
+                        var d = Math.abs((1 - o.t) - twinkleWave);
+                        if (d < 0.22) boost = (1 - d / 0.22) * 0.9;
+                    }
+                    o.mat.emissiveIntensity = 0.56 + wave * (0.28 + harmonyPulse * 0.3) + boost;
+                }
+
+                starGroup.rotation.y = -elapsed * 0.42;
+                var sPulse = 1 + Math.sin(elapsed * 2.2) * 0.07 + harmonyPulse * 0.12;
+                starHalo.scale.set(1.9 * sPulse, 1.9 * sPulse, 1);
+
+                // Background bokeh snow
+                var bkArr = bokehGeo.attributes.position.array;
+                for (var bk = 0; bk < bokehCount; bk++) {
+                    var bk3 = bk * 3;
+                    bkArr[bk3 + 1] -= bokehSpeed[bk];
+                    bkArr[bk3] += Math.sin(elapsed * 0.4 + bk) * 0.006;
+                    if (bkArr[bk3 + 1] < -10) {
+                        bkArr[bk3 + 1] = 10;
+                        bkArr[bk3] = (Math.random() - 0.5) * 32;
+                    }
+                }
+                bokehGeo.attributes.position.needsUpdate = true;
+
+                // Falling snow inside globe with vortex swirl
+                snowVortex = Math.max(0, snowVortex - dt * 0.45);
+                var sArr = snowGeo.attributes.position.array;
+                for (var sn = 0; sn < snowCount; sn++) {
+                    var sn3 = sn * 3;
+                    var x = sArr[sn3];
+                    var y = sArr[sn3 + 1];
+                    var z = sArr[sn3 + 2];
+
+                    y -= snowSpeed[sn] * (1 - snowVortex * 0.35);
+                    if (snowVortex > 0.02) {
+                        var angle = snowVortex * 0.045;
+                        var cosA = Math.cos(angle);
+                        var sinA = Math.sin(angle);
+                        var nx = x * cosA - z * sinA;
+                        var nz = x * sinA + z * cosA;
+                        x = nx;
+                        z = nz;
+                        y += snowVortex * 0.01;
+                    } else {
+                        x += Math.sin(elapsed * 0.8 + snowPhase[sn]) * 0.004;
+                    }
+
+                    var dist = Math.hypot(x, y, z);
+                    if (y < FLOOR_Y + 0.22 || dist > GLOBE_RADIUS - 0.25) {
+                        var nr = Math.sqrt(Math.random()) * (GLOBE_RADIUS - 0.8);
+                        var ntheta = Math.random() * Math.PI * 2;
+                        x = Math.cos(ntheta) * nr;
+                        z = Math.sin(ntheta) * nr;
+                        y = Math.min(GLOBE_RADIUS - 0.55, 2.8 + Math.random() * 1.4);
+                    }
+
+                    sArr[sn3] = x;
+                    sArr[sn3 + 1] = y;
+                    sArr[sn3 + 2] = z;
+                }
+                snowGeo.attributes.position.needsUpdate = true;
+
+                renderer.render(scene, camera);
+            }
+
+            window.addEventListener('resize', function () {
+                var w = window.innerWidth || document.documentElement.clientWidth || 360;
+                var h = window.innerHeight || document.documentElement.clientHeight || 640;
+                camera.aspect = w / h;
+                camera.updateProjectionMatrix();
+                renderer.setSize(w, h);
+                renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            });
+
+            updateCameraFromOrbit(0.016);
+            animate();
+        })();
+    </script>
+</body>
+</html>
